@@ -1,0 +1,104 @@
+name: "Sync upstream main into develop"
+
+# Periodically merges public cupy/cupy@main into NVIDIA-dev/cupy@develop via a
+# merge PR (merge without squashing so public commit SHAs remain in develop's
+# ancestry). Requires a repo-scoped GitHub App with Contents: write, Workflows:
+# write, and Pull requests: write so upstream workflow changes can be pushed
+# and PR checks run.
+
+on:
+  schedule:
+    # Twice daily at 06:17 and 18:17 UTC.
+    - cron: "17 6,18 * * *"
+  workflow_dispatch: {}
+
+permissions: {}
+
+concurrency:
+  group: sync-upstream-main
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: Open merge PR from cupy/cupy@main
+    if: github.repository == 'NVIDIA-dev/cupy'
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Create GitHub App token
+        id: app-token
+        uses: actions/create-github-app-token@bcd2ba49218906704ab6c1aa796996da409d3eb1  # v3.2.0
+        with:
+          client-id: ${{ vars.CUPY_PRIVATE_AUTOMATION_APP_CLIENT_ID }}
+          private-key: ${{ secrets.CUPY_PRIVATE_AUTOMATION_APP_PRIVATE_KEY }}
+          owner: ${{ github.repository_owner }}
+          repositories: ${{ github.event.repository.name }}
+          permission-contents: write
+          permission-workflows: write
+          permission-pull-requests: write
+
+      - name: Checkout develop
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          ref: develop
+          fetch-depth: 0
+          persist-credentials: true
+          token: ${{ steps.app-token.outputs.token }}
+
+      - name: Merge cupy/cupy@main and open/update PR
+        env:
+          GH_TOKEN: ${{ steps.app-token.outputs.token }}
+          SYNC_BRANCH: sync/upstream-main
+        run: |
+          set -euo pipefail
+
+          git config user.name "cupy-private-automation[bot]"
+          git config user.email "cupy-private-automation[bot]@users.noreply.github.com"
+
+          git remote add upstream https://github.com/cupy/cupy.git
+          git fetch --no-tags upstream refs/heads/main:refs/remotes/upstream/main
+
+          upstream_sha="$(git rev-parse refs/remotes/upstream/main)"
+          if git merge-base --is-ancestor "${upstream_sha}" HEAD; then
+            echo "::notice::develop already contains cupy/cupy@main (${upstream_sha}); nothing to do."
+            exit 0
+          fi
+
+          # Always start fresh from develop so the PR stays a clean single merge
+          # commit of upstream/main into current develop.
+          git checkout -B "${SYNC_BRANCH}" origin/develop
+          if ! git merge --no-ff --no-edit \
+              -m "Merge cupy/cupy@main (${upstream_sha:0:9}) into develop" \
+              "${upstream_sha}"; then
+            echo "::error::Merge conflict integrating cupy/cupy@${upstream_sha} into develop; resolve manually."
+            git status --short
+            exit 1
+          fi
+
+          # Avoid unnecessary force-pushes if an open sync PR already has the
+          # exact same tree and parents.
+          if git ls-remote --exit-code --heads origin "${SYNC_BRANCH}" >/dev/null 2>&1; then
+            git fetch --no-tags origin "refs/heads/${SYNC_BRANCH}:refs/remotes/origin/${SYNC_BRANCH}"
+            if [[ "$(git rev-parse HEAD^{tree})" == "$(git rev-parse "origin/${SYNC_BRANCH}^{tree}")" ]] && \
+               [[ "$(git rev-parse HEAD^1)" == "$(git rev-parse "origin/${SYNC_BRANCH}^1" 2>/dev/null || true)" ]] && \
+               [[ "$(git rev-parse HEAD^2)" == "$(git rev-parse "origin/${SYNC_BRANCH}^2" 2>/dev/null || true)" ]]; then
+              echo "::notice::${SYNC_BRANCH} already carries this exact merge (${upstream_sha}); skipping push."
+              exit 0
+            fi
+          fi
+
+          git push --force origin "HEAD:refs/heads/${SYNC_BRANCH}"
+
+          pr_title="Sync cupy/cupy@main (${upstream_sha:0:9}) into develop"
+          pr_body="Automated merge of public \`cupy/cupy@main\` (\`${upstream_sha}\`) into \`develop\`.
+
+          Merge **without squashing** so upstream commit SHAs remain in \`develop\` ancestry."
+
+          existing_pr="$(gh pr list --base develop --head "${SYNC_BRANCH}" --state open --json number --jq '.[0].number // empty')"
+          if [[ -n "${existing_pr}" ]]; then
+            gh pr edit "${existing_pr}" --title "${pr_title}" --body "${pr_body}"
+            echo "::notice::Updated sync PR #${existing_pr} for cupy/cupy@${upstream_sha}."
+          else
+            pr_url="$(gh pr create --base develop --head "${SYNC_BRANCH}" --title "${pr_title}" --body "${pr_body}")"
+            echo "::notice::Opened sync PR ${pr_url} for cupy/cupy@${upstream_sha}."
+          fi
