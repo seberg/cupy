@@ -100,6 +100,7 @@ jobs:
         with:
           ref: ${{ inputs.ref || github.sha }}
           fetch-depth: 1
+          submodules: recursive
 
       - name: Setup proxy cache
         uses: nv-gha-runners/setup-proxy-cache@main
@@ -197,7 +198,10 @@ jobs:
             run-tests) ;;
             *) echo "Unsupported test script: ${TEST_SCRIPT}"; exit 1 ;;
           esac
-          "${TEST_SCRIPT}"
+          # Run in its own process group so Trim can reap it on cancel.
+          setsid bash -c 'echo $$ > "$1"; shift; exec "$@"' _ \
+            "${RUNNER_TEMP}/run_tests.pgid" "${TEST_SCRIPT}"
+          rm -f "${RUNNER_TEMP}/run_tests.pgid"
 
       - name: Trim CuPy kernel cache
         id: kernel-cache-trim
@@ -207,11 +211,23 @@ jobs:
           CUPY_CACHE_DIR: ${{ runner.temp }}/cupy_kernel_cache
           BEFORE_DIGEST: ${{ steps.kernel-cache-before.outputs.digest || '' }}
         run: |
+          # Container cancellation kills host `docker exec` without stopping
+          # the in-container pytest process; reap its process group before tar.
+          if [[ -s "${RUNNER_TEMP}/run_tests.pgid" ]]; then
+            pgid="$(cat "${RUNNER_TEMP}/run_tests.pgid")"
+            kill -9 -- "-${pgid}" 2>/dev/null || true
+            for _ in $(seq 1 50); do
+              kill -0 -- "-${pgid}" 2>/dev/null || break
+              sleep 0.1
+            done
+            rm -f "${RUNNER_TEMP}/run_tests.pgid"
+          fi
           changed=false
           if [[ -d "${CUPY_CACHE_DIR}" ]]; then
             find "${CUPY_CACHE_DIR}" -type f \( \
               -name "libcufft_static_*.a" -or \
-              -name "cupy_callback_*.so" \
+              -name "cupy_callback_*.so" -or \
+              -name "tmp*" \
             \) -delete
             # Match .pfnci/linux/tests/actions/cleanup.sh's 3 GiB per-lane cap.
             python .pfnci/trim_cupy_kernel_cache.py --max-size $((3*1024*1024*1024)) --rm
